@@ -1,0 +1,898 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="rental-folio" content="1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>happyshot x cottoncraft</title>
+</head>
+<body>
+<script>
+(() => {
+'use strict';
+
+// =========================================================================
+// (ทางเลือก) ใส่ Web App URL ตั้งต้นที่นี่ เพื่อให้ทุกคนเปิดลิงก์แล้วโหลดข้อมูลทันที
+// * ห้ามใส่ Secret Token ลงในไฟล์นี้เด็ดขาด *
+// =========================================================================
+const DEFAULT_WEBAPP_URL = '';
+
+const KEY = 'phone-rental-v1';
+const SYNC_KEY = 'phone-rental-sync-v1';
+const DEV = [
+  {id:'findx9', n:'OPPO Find X9 Ultra', s:'happyshot (ครีม)'},
+  {id:'x300pro', n:'vivo X300 Pro', s:'happyshot (นินจา)'},
+  {id:'x300u', n:'vivo X300 Ultra', s:'cottoncraft (ฝ้าย) + เลนส์400มม.'}
+];
+const TYPES = ['CONCERT','Fanmeet','EVENT','ทริปต่างประเทศ','อื่นๆ'];
+const PAY = ['มัดจำ100','มัดจำ200','มัดจำ300','จ่ายหน้างาน','จ่ายเต็มจำนวน'];
+const GEAR = ['โทรศัพท์','เลนส์200มม.','เลนส์300มม.','เลนส์400มม.','PWB'];
+const SENDERS = ['ครีม','ฝ้าย','มิ้ง'];
+const PEOPLE = [...SENDERS,'นินจา'];
+
+const fresh = () => ({version:2, bookings:[], closed:{}, shares:[], tx:[], split:{device:50, expense:30, each:10, people:2}});
+const freshSync = () => ({
+  url: '',
+  token: '',
+  maskPush: true,
+  maskView: true,
+  summaryOnly: false,
+  lastSync: '',
+  lastStatus: '',
+  unlocked: false
+});
+
+let db = fresh();
+let syncCfg = freshSync();
+let canSave = true;
+let native = false;
+let syncing = false;
+let fromSharedLink = false;
+
+const valid = d => d && ['bookings','shares','tx'].every(k => Array.isArray(d[k]));
+const nowIso = () => new Date().toISOString();
+const stamp = obj => ({...obj, updatedAt: obj.updatedAt || ''});
+const merge = d => ({
+  ...fresh(),
+  ...d,
+  version: 2,
+  bookings: (d.bookings || []).map(b => stamp({...b, channel: b.channel || ''})),
+  shares: (d.shares || []).map(stamp),
+  tx: (d.tx || []).map(stamp),
+  closed: d.closed || {},
+  split: {...fresh().split, ...d.split}
+});
+
+// ดึง Web App URL จาก ?sheet=... หรือ #sheet=...
+function readSheetFromUrl() {
+  try {
+    const sp = new URLSearchParams(location.search);
+    if (sp.get('sheet')) return sp.get('sheet').trim();
+    const rawHash = (location.hash || '').replace(/^#/, '');
+    if (rawHash) {
+      const hp = new URLSearchParams(rawHash);
+      if (hp.get('sheet')) return hp.get('sheet').trim();
+    }
+  } catch (e) {}
+  return '';
+}
+
+function loadSyncLocal() {
+  try {
+    const raw = localStorage.getItem(SYNC_KEY);
+    if (raw) syncCfg = {...freshSync(), ...JSON.parse(raw)};
+  } catch (e) {}
+  const urlParam = readSheetFromUrl();
+  if (urlParam) {
+    syncCfg.url = urlParam;
+    fromSharedLink = true;
+  } else if (!syncCfg.url && DEFAULT_WEBAPP_URL) {
+    syncCfg.url = DEFAULT_WEBAPP_URL.trim();
+    fromSharedLink = true;
+  }
+}
+
+function saveSync() {
+  try {
+    localStorage.setItem(SYNC_KEY, JSON.stringify(syncCfg));
+  } catch (e) {}
+  if (native) bridge('savesync');
+}
+
+const activeUrl = () => (syncCfg.url || DEFAULT_WEBAPP_URL || '').trim();
+const isViewer = () => {
+  // ถ้ามีลิงก์ชีต (โหมดแชร์/ออนไลน์) และยังไม่ได้ปลดล็อก Admin -> Viewer Mode
+  if (activeUrl() && !syncCfg.unlocked) return true;
+  return false;
+};
+const shouldMaskPhone = () => isViewer() || Boolean(syncCfg.maskView);
+
+function maskPhone(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.includes('xxx')) return s;
+  const d = s.replace(/\D/g, '');
+  if (d.length >= 9) return d.slice(0, 3) + '-xxx-x' + d.slice(-3);
+  if (d.length >= 5) return d.slice(0, 2) + '-xxx-' + d.slice(-2);
+  return 'xxx-xxxx';
+}
+
+const bridge = a => { location.href = 'rentalfolio://' + a; };
+
+window.getData = () => JSON.stringify(db);
+window.getSyncConfig = () => JSON.stringify(syncCfg);
+window.getShareUrl = () => buildShareUrl();
+window.loadData = (d, sCfg) => {
+  native = true;
+  canSave = true;
+  db = valid(d) ? merge(d) : fresh();
+  if (sCfg && typeof sCfg === 'object') {
+    const urlParam = readSheetFromUrl();
+    syncCfg = {...freshSync(), ...sCfg};
+    if (urlParam) { syncCfg.url = urlParam; fromSharedLink = true; }
+  }
+  render();
+  if (activeUrl()) autoPullOnOpen();
+};
+
+function toast(msg) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  el.setAttribute('role','status');
+  ([...document.querySelectorAll('dialog[open]')].pop() || document.body).append(el);
+  setTimeout(() => el.remove(), 3200);
+}
+window.toast = toast;
+
+function ask(msg) {
+  return new Promise(res => {
+    const d = document.createElement('dialog');
+    d.innerHTML = '<p></p><form method="dialog" class="bar"><button value="y" class="on">ยืนยัน</button><button value="n">ยกเลิก</button></form>';
+    d.querySelector('p').textContent = msg;
+    d.onclose = () => { d.remove(); res(d.returnValue === 'y'); };
+    document.body.append(d);
+    d.showModal();
+  });
+}
+
+try {
+  const raw = localStorage.getItem(KEY);
+  if (raw) db = merge(JSON.parse(raw));
+} catch (e) {
+  canSave = false;
+  setTimeout(() => toast('อ่านข้อมูลเดิมไม่ได้ จะยังไม่บันทึกทับ'));
+}
+loadSyncLocal();
+
+const pad = n => String(n).padStart(2,'0');
+const now = new Date();
+const today = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
+const ui = {page:'cal', month:today.slice(0,7), dev:DEV[0].id, q:'', type:'', status:''};
+const r2 = n => Math.round((Number(n) || 0) * 100) / 100;
+const baht = n => (n < 0 ? '-' : '') + '฿' + Math.abs(r2(n)).toLocaleString('en-US',{minimumFractionDigits:2, maximumFractionDigits:2});
+const sum = (a,k) => r2(a.reduce((t,x) => t + r2(x[k]), 0));
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
+const dev = id => DEV.find(d => d.id === id) || DEV[0];
+const due = b => b.pay === 'จ่ายเต็มจำนวน' ? 0 : r2(Math.max(0, r2(b.price) - (Number((b.pay||'').replace('มัดจำ','')) || 0)));
+const mName = m => new Date(m + '-01T00:00').toLocaleDateString('th-TH',{month:'long', year:'numeric'});
+const fmtTime = iso => {
+  if (!iso) return 'ยังไม่เคยซิงก์';
+  try {
+    return new Date(iso).toLocaleString('th-TH',{dateStyle:'short', timeStyle:'short'});
+  } catch (e) { return iso; }
+};
+const opts = (list, sel) => list.map(o => { const [v,l] = Array.isArray(o) ? o : [o,o]; return `<option value="${esc(v)}"${String(v)===String(sel)?' selected':''}>${esc(l)}</option>`; }).join('');
+const btn = (a, label, id='', cls='') => `<button type="button" class="${cls}" data-a="${a}" data-id="${esc(id)}">${label}</button>`;
+const table = (head, rows) => `<div class="scroll"><table><thead><tr>${head.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td colspan="${head.length}" class="muted">ยังไม่มีรายการ</td></tr>`}</tbody></table></div>`;
+
+const activeBookings = () => db.bookings.filter(b => !b.deleted);
+const activeShares = () => db.shares.filter(s => !s.deleted);
+const activeTx = () => db.tx.filter(x => !x.deleted);
+const displayPhone = p => shouldMaskPhone() ? maskPhone(p) : String(p || '');
+
+function buildShareUrl() {
+  const url = activeUrl();
+  if (!url) return '';
+  const base = location.href.split('#')[0].split('?')[0];
+  return `${base}#sheet=${encodeURIComponent(url)}`;
+}
+
+// =========================================================================
+// Google Sheets Sync (Apps Script Web App)
+// =========================================================================
+function mergeById(localArr, remoteArr) {
+  const map = new Map();
+  (localArr || []).forEach(item => {
+    if (item && item.id) map.set(String(item.id), item);
+  });
+  (remoteArr || []).forEach(item => {
+    if (!item || !item.id) return;
+    const id = String(item.id);
+    if (!map.has(id)) {
+      map.set(id, item);
+      return;
+    }
+    const loc = map.get(id);
+    const lTs = String(loc.updatedAt || '');
+    const rTs = String(item.updatedAt || '');
+    if (rTs && lTs) {
+      if (rTs >= lTs) map.set(id, {...loc, ...item});
+    } else if (rTs && !lTs) {
+      map.set(id, {...loc, ...item});
+    } else if (!rTs && !lTs) {
+      map.set(id, {...loc, ...item});
+    }
+  });
+  return Array.from(map.values());
+}
+
+async function callGasPost(url, payload) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload),
+    redirect: 'follow'
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function callGasGet(url, params) {
+  const sep = url.includes('?') ? '&' : '?';
+  const qs = new URLSearchParams(params).toString();
+  const res = await fetch(`${url}${sep}${qs}`, { method: 'GET', redirect: 'follow' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function testConnection(customUrl, customToken) {
+  const url = (customUrl ?? activeUrl()).trim();
+  const token = (customToken ?? syncCfg.token ?? '').trim();
+  if (!url) { toast('กรุณากรอก Web App URL ก่อน'); return null; }
+  if (syncing) return null;
+  syncing = true; renderStatusOnly();
+  try {
+    const out = await callGasPost(url, { action: 'test', token });
+    if (!out.ok) throw new Error(out.message || 'เชื่อมต่อไม่สำเร็จ');
+    if (token && out.tokenValid) {
+      syncCfg.lastStatus = 'เชื่อมต่อ Admin สำเร็จ';
+      toast('เชื่อมต่อสำเร็จ (สิทธิ์ Admin / แก้ไขได้)');
+    } else if (token && !out.tokenValid) {
+      syncCfg.lastStatus = 'Token ไม่ถูกต้อง (ดูได้อย่างเดียว)';
+      toast('เชื่อมต่อได้ แต่ Secret Token ไม่ถูกต้อง');
+    } else {
+      syncCfg.lastStatus = 'เชื่อมต่อ Viewer สำเร็จ';
+      toast('เชื่อมต่อสำเร็จ (โหมด Viewer / ดูอย่างเดียว)');
+    }
+    saveSync();
+    return out;
+  } catch (e) {
+    syncCfg.lastStatus = 'เชื่อมต่อไม่สำเร็จ';
+    saveSync();
+    toast('เชื่อมต่อไม่สำเร็จ: ' + e.message);
+    return null;
+  } finally {
+    syncing = false;
+    render();
+  }
+}
+
+async function pullFromSheet(silent = false) {
+  const url = activeUrl();
+  if (!url) { if (!silent) toast('ยังไม่ได้ตั้งค่า Web App URL'); return false; }
+  if (syncing) return false;
+  syncing = true; renderStatusOnly();
+  try {
+    const useToken = syncCfg.unlocked && syncCfg.token ? syncCfg.token : '';
+    const out = useToken
+      ? await callGasPost(url, { action: 'pull', token: useToken, summaryOnly: Boolean(syncCfg.summaryOnly) })
+      : await callGasGet(url, { action: 'pull', summaryOnly: syncCfg.summaryOnly ? '1' : '0' });
+
+    if (!out.ok) throw new Error(out.message || 'ดึงข้อมูลไม่สำเร็จ');
+    const remote = out.data || {};
+    if (isViewer()) {
+      // โหมด Viewer แสดงข้อมูลสดจาก Google Sheets โดยตรง
+      db = merge({
+        version: 2,
+        bookings: remote.bookings || [],
+        shares: remote.shares || [],
+        tx: remote.tx || [],
+        split: remote.split || db.split,
+        closed: {}
+      });
+    } else {
+      // โหมด Admin รวมข้อมูลตาม id (ไม่ทับข้อมูลออฟไลน์ที่ใหม่กว่า)
+      db = merge({
+        ...db,
+        bookings: syncCfg.summaryOnly ? db.bookings : mergeById(db.bookings, remote.bookings || []),
+        shares: mergeById(db.shares, remote.shares || []),
+        tx: mergeById(db.tx, remote.tx || []),
+        split: remote.split ? {...fresh().split, ...remote.split} : db.split
+      });
+    }
+    syncCfg.lastSync = out.syncedAt || nowIso();
+    syncCfg.lastStatus = out.role === 'admin' ? 'ดึงข้อมูลล่าสุดแล้ว (Admin)' : 'ดึงข้อมูลล่าสุดแล้ว (Viewer)';
+    saveSync();
+    save(false); // บันทึกแคชออฟไลน์ลง localStorage / iCloud
+    if (!silent) toast(syncCfg.summaryOnly ? 'ดึงข้อมูลสรุป/ส่วนแบ่งแล้ว' : 'ดึงข้อมูลจาก Google Sheets แล้ว');
+    return true;
+  } catch (e) {
+    syncCfg.lastStatus = 'ออฟไลน์ / ดึงไม่สำเร็จ';
+    saveSync();
+    if (!silent) toast('ดึงข้อมูลไม่สำเร็จ: ' + e.message);
+    return false;
+  } finally {
+    syncing = false;
+    render();
+  }
+}
+
+async function pushToSheet() {
+  const url = activeUrl();
+  if (!url) return toast('ยังไม่ได้ตั้งค่า Web App URL');
+  if (!syncCfg.unlocked || !syncCfg.token) {
+    openUnlockDialog();
+    return toast('กรุณาปลดล็อกสิทธิ์ Admin ก่อนส่งข้อมูลขึ้นชีต');
+  }
+  if (syncing) return;
+  syncing = true; renderStatusOnly();
+  try {
+    const payload = {
+      action: 'push',
+      token: syncCfg.token,
+      options: {
+        maskPhones: Boolean(syncCfg.maskPush),
+        summaryOnly: Boolean(syncCfg.summaryOnly)
+      },
+      data: {
+        bookings: syncCfg.summaryOnly ? [] : db.bookings,
+        shares: db.shares,
+        tx: db.tx,
+        split: db.split
+      }
+    };
+    const out = await callGasPost(url, payload);
+    if (!out.ok) {
+      if (out.error === 'UNAUTHORIZED') {
+        syncCfg.unlocked = false;
+        saveSync();
+      }
+      throw new Error(out.message || 'ส่งข้อมูลไม่สำเร็จ');
+    }
+    syncCfg.lastSync = out.syncedAt || nowIso();
+    const st = out.stats || {};
+    const totalChanged = ((st.bookings?.inserted || 0) + (st.bookings?.updated || 0) + (st.shares?.inserted || 0) + (st.shares?.updated || 0) + (st.tx?.inserted || 0) + (st.tx?.updated || 0));
+    syncCfg.lastStatus = syncCfg.summaryOnly
+      ? `ส่งข้อมูลสรุปแล้ว (${totalChanged} รายการ)`
+      : `ส่งข้อมูลขึ้นชีตแล้ว (${totalChanged} รายการ)`;
+    saveSync();
+    toast(syncCfg.summaryOnly ? 'ส่งเฉพาะข้อมูลสรุป/ส่วนแบ่งขึ้นชีตแล้ว' : 'ส่งข้อมูลขึ้น Google Sheets สำเร็จ');
+  } catch (e) {
+    syncCfg.lastStatus = 'ส่งข้อมูลไม่สำเร็จ';
+    saveSync();
+    toast('ส่งข้อมูลไม่สำเร็จ: ' + e.message);
+  } finally {
+    syncing = false;
+    render();
+  }
+}
+
+let autoPulled = false;
+function autoPullOnOpen() {
+  if (autoPulled) return;
+  autoPulled = true;
+  if (activeUrl()) {
+    pullFromSheet(true).then(ok => {
+      if (ok && fromSharedLink && isViewer()) toast('โหลดข้อมูลล่าสุดจาก Google Sheets แล้ว (โหมดดูอย่างเดียว)');
+    });
+  }
+}
+
+document.head.insertAdjacentHTML('beforeend', `<style>
+:root{color-scheme:light dark;--bg:#fff;--sf:#f5f5f5;--el:#ebebeb;--bd:rgba(10,10,10,.1);--tx:#0a0a0a;--t2:#525252;--ac:#7fa990;--soft:#e8f1eb;--acbd:#b7d1c1;--actx:#234230;--red:#dc2626;--redbg:rgba(220,38,38,.09);--amber:#b45309;--amberbg:rgba(245,158,11,.14)}
+@media(prefers-color-scheme:dark){:root{--bg:#050505;--sf:#121212;--el:#1e1e1e;--bd:rgba(250,250,250,.12);--tx:#fafafa;--t2:#a3a3a3;--ac:#8fc0a3;--soft:rgba(143,192,163,.16);--acbd:rgba(143,192,163,.32);--actx:#cde5d6;--amber:#fbbf24;--amberbg:rgba(251,191,36,.15)}}
+*{box-sizing:border-box}
+body{margin:0;padding:calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));background:var(--bg);color:var(--tx);font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Rounded","SF Pro Text","Noto Sans Thai",sans-serif;font-variant-numeric:tabular-nums}
+.top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
+h1{font-size:20px;margin:0}h3{margin:0 0 8px}
+nav,.bar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;align-items:center}
+.syncbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--sf);border:1px solid var(--bd);border-radius:14px;padding:8px 12px;margin:10px 0;font-size:13px}
+.badge{border-radius:999px;padding:2px 9px;font-size:12px;font-weight:600;border:1px solid var(--bd);background:var(--el)}
+.badge.viewer{background:var(--amberbg);color:var(--amber);border-color:transparent}
+.badge.admin{background:var(--soft);color:var(--actx);border-color:var(--acbd)}
+button,input,select{font:inherit;color:inherit;background:var(--el);border:1px solid var(--bd);border-radius:10px;padding:7px 11px;max-width:100%}
+button{cursor:pointer}:focus-visible{outline:2px solid var(--ac)}
+button:disabled,input:disabled,select:disabled{opacity:.55;cursor:not-allowed}
+.on{background:var(--soft);border-color:var(--acbd);color:var(--actx)}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:22px;padding:16px;margin:12px 0}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr))}.grid .card{margin:0}
+label{display:flex;flex-direction:column;gap:4px;color:var(--t2)}label input,label select{color:var(--tx)}
+label.chk{flex-direction:row;align-items:center;gap:8px;color:var(--tx);cursor:pointer}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}
+th,td{border-bottom:1px solid var(--bd);padding:8px;text-align:left;vertical-align:top;white-space:nowrap}
+.cal{min-width:720px;table-layout:fixed}.cal td{white-space:normal}.cal th:first-child{width:110px}
+.ev{border:1px solid var(--acbd);background:var(--soft);color:var(--actx);border-radius:10px;padding:6px 8px;margin-bottom:4px;cursor:pointer}
+.seg{display:flex;gap:2px;background:var(--sf);border:1px solid var(--bd);border-radius:10px;padding:2px;margin-bottom:4px}.seg button{flex:1;border:1px solid transparent;background:none;color:var(--t2);padding:3px;font-size:12px;border-radius:8px}.seg .sel{background:var(--el);color:var(--tx)}.seg .on{background:var(--soft);border-color:var(--acbd);color:var(--actx)}.tag{border:1px solid var(--acbd);border-radius:6px;padding:0 5px;font-size:11px}
+.done{background:var(--soft);color:var(--actx)}.closed{background:var(--redbg)}.red{color:var(--red)}
+.muted{color:var(--t2)}.big{font-size:22px;font-weight:600}.pos{color:var(--actx);background:var(--soft);border-radius:8px;padding:0 6px}
+.toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--tx);color:var(--bg);padding:10px 16px;border-radius:12px;z-index:9;width:max-content;max-width:90vw}
+textarea{width:100%;font:inherit;background:var(--el);color:var(--tx);border:1px solid var(--bd);border-radius:10px}
+dialog{background:var(--sf);color:var(--tx);border:1px solid var(--bd);border-radius:22px;width:min(640px,94vw);padding:18px}
+.full{grid-column:1 / -1}
+.note{font-size:12px;color:var(--t2);background:var(--el);padding:8px 10px;border-radius:10px;margin:8px 0}
+</style>`);
+
+document.body.innerHTML = `<div class="top"><h1>happyshot × cottoncraft</h1><div id="role-badge"></div></div><div id="syncbar" class="syncbar"></div><nav id="nav"></nav><main id="main"></main><dialog id="dlg"></dialog>`;
+const $ = s => document.querySelector(s);
+const money = n => `<span class="${n > 0 ? 'pos' : n < 0 ? 'red' : ''}">${baht(n)}</span>`;
+
+function save(doRender = true) {
+  if (native) bridge('save');
+  else if (canSave) {
+    try { localStorage.setItem(KEY, JSON.stringify(db)); }
+    catch (e) { toast('บันทึกไม่สำเร็จ กรุณา Export เก็บไว้'); }
+  }
+  if (doRender) render();
+}
+
+function renderStatusOnly() {
+  const rb = $('#role-badge'), sb = $('#syncbar');
+  if (!rb || !sb) return;
+  const url = activeUrl();
+  const viewer = isViewer();
+  rb.innerHTML = url
+    ? (viewer
+        ? `<span class="badge viewer">👁 โหมดดูอย่างเดียว</span>`
+        : `<span class="badge admin">✏️ โหมด Admin</span>`)
+    : `<span class="badge">📱 โหมดออฟไลน์</span>`;
+
+  const statusText = syncing
+    ? 'กำลังซิงก์ข้อมูล...'
+    : (url ? `${syncCfg.lastStatus || 'พร้อมซิงก์'} · ล่าสุด ${fmtTime(syncCfg.lastSync)}` : 'ยังไม่เชื่อมต่อ Google Sheets (ใช้ข้อมูลในเครื่อง/iCloud)');
+
+  const actions = [];
+  if (url) {
+    actions.push(btn('pull', syncing ? 'กำลังดึง...' : 'ดึงล่าสุด', '', syncing ? '' : ''));
+    if (viewer) {
+      actions.push(btn('unlock', '🔓 ปลดล็อก Admin', '', 'on'));
+    } else {
+      actions.push(btn('push', '☁️ ส่งขึ้นชีต', '', 'on'));
+      actions.push(btn('lock', '🔒 ล็อก Viewer'));
+    }
+  }
+  actions.push(btn('settings', '⚙️ ตั้งค่าซิงก์'));
+
+  sb.innerHTML = `<span class="muted" style="flex:1;min-width:180px">${esc(statusText)}${shouldMaskPhone() && url ? ' · ซ่อนเบอร์' : ''}</span><div class="bar" style="margin:0">${actions.join('')}</div>`;
+}
+
+const onDay = (id, date) => activeBookings().filter(b => b.dev===id && b.start<=date && b.end>=date);
+const tag = c => c ? `<span class="tag">${esc(c)}</span> ` : '';
+function calendar() {
+  const viewer = isViewer();
+  const [y,m] = ui.month.split('-').map(Number);
+  let rows = '';
+  for (let d = 1; d <= new Date(y,m,0).getDate(); d++) {
+    const date = `${ui.month}-${pad(d)}`;
+    rows += `<tr><th${date===today?' class="on"':''}>${d} ${new Date(y,m-1,d).toLocaleDateString('th-TH',{weekday:'long'})}</th>` + DEV.map(v => {
+      const list = onDay(v.id, date), key = `${v.id}|${date}`, has = list.length > 0;
+      const lines = list.map(b => `<div class="ev" ${viewer ? '' : `data-a="editB" data-id="${esc(b.id)}"`}>${b.done?'✅ ':''}${tag(b.channel)}<b>${esc(b.name)}</b> · ${esc(b.pickup||'ยังไม่ระบุเวลา')} · ${esc(b.place||'ยังไม่ระบุสถานที่')} · ${baht(b.price)}${viewer ? '' : (b.phone ? ` · ${esc(displayPhone(b.phone))}` : '')}</div>`).join('');
+      const seg = viewer
+        ? `<div class="seg"><span class="badge ${has?'admin':''}" style="width:100%;text-align:center">${has?'มีคิว':'ว่าง'}</span></div>`
+        : `<div class="seg">${btn('none','ไม่มีคิว',key,has?'':'sel')}${btn('day','มีคิว',key,has?'on':'')}</div>`;
+      return `<td ${viewer ? '' : `data-a="day" data-id="${key}"`}>${seg}${lines}</td>`;
+    }).join('') + '</tr>';
+  }
+  return `<div class="bar"><input type="month" data-f="month" value="${ui.month}"><b>${mName(ui.month)}</b>${viewer?'<span class="muted">โหมดดูอย่างเดียว: กดปลดล็อก Admin เพื่อเพิ่มหรือแก้ไขคิว</span>':''}</div><div class="scroll"><table class="cal"><thead><tr><th>วันที่</th>${DEV.map(v=>`<th>${v.n}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function bookingRows() {
+  const viewer = isViewer();
+  const q = ui.q.toLowerCase();
+  const head = ['เสร็จยัง','ประเภท','เริ่ม','สิ้นสุด','งาน','ราคา','จ่ายเงิน','คงเหลือ','อุปกรณ์','เวลานัดรับ','สถานที่นัดรับ','ช่องทาง','ลูกค้า','เบอร์'];
+  if (!viewer) head.push('');
+  return table(head,
+    activeBookings()
+      .filter(b => b.dev===ui.dev && (!ui.type || b.type===ui.type) && (!ui.status || String(!!b.done)===ui.status) && [b.job,b.name,displayPhone(b.phone),b.place,b.channel].join(' ').toLowerCase().includes(q))
+      .sort((a,b) => a.start.localeCompare(b.start))
+      .map(b => `<tr class="${b.done?'done':''}">
+        <td><input type="checkbox" data-done="${b.id}"${b.done?' checked':''}${viewer?' disabled':''}></td>
+        <td>${esc(b.type)}</td><td>${esc(b.start)}</td><td>${esc(b.end)}</td><td>${esc(b.job)}</td>
+        <td>${baht(b.price)}</td><td>${esc(b.pay)}</td>
+        <td>${b.done||!due(b)?'<span class="pos">ชำระครบ</span>':baht(due(b))}</td>
+        <td>${esc((b.gear||[]).join(', '))}</td><td>${esc(b.pickup)}</td><td>${esc(b.place)}</td>
+        <td>${tag(b.channel)}</td><td>${esc(b.name)}</td><td>${esc(displayPhone(b.phone))}</td>
+        ${viewer ? '' : `<td>${btn('editB','แก้ไข',b.id)} ${btn('postB',b.posted?'ลงบัญชีแล้ว':'ลงบัญชี',b.id,b.posted?'on':'')} ${btn('delB','ลบ',b.id,'red')}</td>`}
+      </tr>`).join(''));
+}
+
+function bookings() {
+  const viewer = isViewer();
+  return `<div class="bar">${DEV.map(v=>btn('dev',v.n,v.id,v.id===ui.dev?'on':'')).join('')}</div><p class="muted">${dev(ui.dev).s}</p>
+  <div class="bar"><input data-f="q" placeholder="ค้นหางาน ลูกค้า สถานที่" value="${esc(ui.q)}"><select data-f="type">${opts([['','ทุกประเภท'],...TYPES],ui.type)}</select><select data-f="status">${opts([['','ทุกสถานะ'],['true','เสร็จแล้ว'],['false','ยังไม่เสร็จ']],ui.status)}</select>${viewer?'':btn('addB','เพิ่มคิว','','on')}</div><div id="list" class="card">${bookingRows()}</div>`;
+}
+
+const calc = (total, travel, pct) => { const net = r2(total - travel), share = r2(net * pct / 100); return {net, share, owner:r2(net - share)}; };
+function shares() {
+  const viewer = isViewer();
+  const formHtml = viewer
+    ? `<div class="card"><span class="muted">โหมดดูอย่างเดียว: ซ่อนฟอร์มบันทึกส่วนแบ่ง (ปลดล็อก Admin เพื่อเพิ่มหรือลบรายการ)</span></div>`
+    : `<form class="card" id="share"><div class="grid">
+  <label>ดึงจากการจอง<select name="bid">${opts([['','กรอกเอง'],...activeBookings().map(b=>[b.id,`${b.start} ${dev(b.dev).n} ${b.job}`])])}</select></label>
+  <label>เครื่องที่ถูกเช่า<select name="dev">${opts(DEV.map(d=>[d.id,d.n]))}</select></label>
+  <label>วันที่<input type="date" name="date" value="${today}" required></label>
+  <label>ชื่องาน<input name="job" required></label>
+  <label>ค่าเช่าทั้งหมด<input type="number" name="total" min="0" step="0.01" required></label>
+  <label>ค่าเดินทาง<input type="number" name="travel" min="0" step="0.01" value="0"></label>
+  <label>ผู้ส่ง/รับคืน<select name="sender">${opts(SENDERS)}</select></label>
+  <label>ส่วนแบ่ง<select name="pct">${opts([[10,'10% เจ้าของรับงาน ส่งหรือรับคืน'],[20,'20% เจ้าของรับงาน ส่งและรับคืน'],[30,'30% (ไม่มีเงื่อนไขในสเปก)'],[40,'40% ผู้ถูกจ้างรับงาน ส่งและรับคืน']])}</select></label>
+  </div><p id="preview" class="big"></p><button class="on">บันทึกส่วนแบ่ง</button></form>`;
+  const head = ['วันที่','งาน','เครื่อง','ค่าเช่า','เดินทาง','หลังหัก','%','ส่วนแบ่ง','เจ้าของได้','ผู้ส่ง'];
+  if (!viewer) head.push('');
+  return `${formHtml}
+  <div class="card"><h3>เรทเริ่มต้น (ผู้ถูกจ้างรับงานเอง)</h3>อีเว้นท์ ฿690 · แฟนมีต/แฟนไซน์ เลิกหลัง 22.00 น. ฿790 · คอนเสิร์ต ฿1,090<br>ทริปต่างประเทศ 3–5 วัน ฿2,500 · 6 วันขึ้นไป ฿3,000</div>
+  <div class="card">${table(head, activeShares().map(s => { const c = calc(s.total,s.travel,s.pct); return `<tr><td>${esc(s.date)}</td><td>${esc(s.job)}</td><td>${dev(s.dev).n}</td><td>${baht(s.total)}</td><td>${baht(s.travel)}</td><td>${baht(c.net)}</td><td>${esc(s.pct)}%</td><td>${baht(c.share)}</td><td>${money(c.owner)}</td><td>${esc(s.sender)}</td>${viewer?'':`<td>${btn('postS',s.posted?'ส่งแล้ว':'ส่งรายการนี้เข้าหน้าบัญชี',s.id,s.posted?'on':'')} ${btn('delS','ลบ',s.id,'red')}</td>`}</tr>`; }).join(''))}</div>`;
+}
+function preview() {
+  const f = $('#share'); if (!f) return;
+  const c = calc(f.total.value, f.travel.value, f.pct.value);
+  $('#preview').innerHTML = `หลังหักเดินทาง ${baht(c.net)} · ส่วนแบ่ง ${baht(c.share)} · เจ้าของได้ ${money(c.owner)}`;
+}
+
+function account() {
+  const viewer = isViewer();
+  const t = activeTx(), sp = db.split, inc = sum(t,'inc'), exp = sum(t,'exp'), div = sum(t,'div');
+  const line = (l,v) => `<tr><td>${l}</td><td>${money(v)}</td></tr>`;
+  const months = [...new Set(t.map(x => x.date.slice(0,7)))].sort().reverse().map(m => {
+    const a = t.filter(x => x.date.startsWith(m)), i = sum(a,'inc'), e = sum(a,'exp');
+    return `<div class="card"><h3>${mName(m)}</h3><div class="grid"><table>${line('รายรับ',i)}${line('รายจ่าย',e)}${line('รวม',r2(i-e))}</table><table>${line(`ค่าเครื่อง ${sp.device}%`,r2(i*sp.device/100))}${line(`ค่าใช้จ่าย ${sp.expense}%`,r2(i*sp.expense/100))}${line(`ปันผลคนละ ${sp.each}% (${sp.people} คน)`,r2(i*sp.each/100))}</table></div></div>`;
+  }).join('');
+  const cards = [['รายรับรวม',inc],['รายจ่ายรวม',exp],['ยอดคงเหลือในบัญชี',r2(inc-exp-div)],['ค่าใช้จ่ายคงเหลือ',r2(inc*sp.expense/100-exp)]];
+  const head = ['รายการ','รายรับ','รายจ่าย','จ่ายปันผล','ยอดรวม','ผู้รับ/จ่าย','วันที่'];
+  if (!viewer) head.push('');
+  return `<div class="grid">${cards.map(([l,v])=>`<div class="card"><span class="muted">${l}</span><div class="big">${money(v)}</div></div>`).join('')}</div>
+  <div class="bar">${[['device','ค่าเครื่อง %'],['expense','ค่าใช้จ่าย %'],['each','ปันผล/คน %'],['people','จำนวนคน']].map(([k,l])=>`<label>${l}<input type="number" min="0" data-split="${k}" value="${sp[k]}"${viewer?' disabled':''}></label>`).join('')}</div>
+  ${sp.device+sp.expense+sp.each*sp.people!==100?'<p class="red">สัดส่วนรวมไม่เท่ากับ 100%</p>':''}
+  ${viewer?'':`<div class="bar">${btn('addT','เพิ่มรายการ','','on')}<span class="muted">ดึงจากการจองหรือส่วนแบ่งได้ด้วยปุ่มลงบัญชีในหน้านั้น</span></div>`}
+  <div class="card">${table(head, [...t].sort((a,b)=>b.date.localeCompare(a.date)).map(x=>`<tr><td>${esc(x.item)}</td><td>${baht(x.inc)}</td><td>${baht(x.exp)}</td><td>${baht(x.div)}</td><td>${money(r2(x.inc-x.exp))}</td><td>${esc(x.who)}</td><td>${esc(x.date)}</td>${viewer?'':`<td>${btn('editT','แก้ไข',x.id)} ${btn('delT','ลบ',x.id,'red')}</td>`}</tr>`).join(''))}</div>${months}`;
+}
+
+const PAGES = {cal:['ตารางงานรวม',calendar], book:['การจอง',bookings], share:['คำนวณส่วนแบ่ง',shares], acc:['บัญชีและปันผล',account]};
+function render() {
+  renderStatusOnly();
+  const viewer = isViewer();
+  $('#nav').innerHTML = Object.entries(PAGES).map(([k,[l]])=>btn('page',l,k,k===ui.page?'on':'')).join('')
+    + btn('export','Export JSON')
+    + (viewer ? '' : btn('import','Import JSON'));
+  $('#main').innerHTML = PAGES[ui.page][1]();
+  preview();
+}
+
+function openForm(title, fields, data, done) {
+  const d = $('#dlg');
+  d.innerHTML = `<form><h3>${title}</h3><div class="grid">${fields.map(([k,l,t='text',list])=> {
+    const v = data[k] ?? '';
+    if (t==='select') return `<label>${l}<select name="${k}"${k==='channel'?' required':''}>${opts(list,v)}</select></label>`;
+    if (t==='multi') return `<fieldset><legend>${l}</legend>${list.map(o=>`<div><input type="checkbox" name="${k}" value="${o}"${(v||[]).includes(o)?' checked':''}> ${o}</div>`).join('')}</fieldset>`;
+    return `<label>${l}<input type="${t}" name="${k}" value="${esc(v)}"${t==='number'?' min="0" step="0.01"':''}${t==='date'||k==='name'||k==='item'?' required':''}></label>`;
+  }).join('')}</div><div class="bar"><button class="on">บันทึก</button>${btn('cancel','ยกเลิก')}</div></form>`;
+  d.querySelector('form').onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target), out = {};
+    fields.forEach(([k,,t]) => out[k] = t==='multi' ? fd.getAll(k) : t==='number' ? r2(fd.get(k)) : fd.get(k));
+    if (await done(out) !== false) { d.close(); save(); }
+  };
+  d.showModal();
+}
+
+function openUnlockDialog() {
+  const d = $('#dlg');
+  d.innerHTML = `<form id="unlock-form">
+    <h3>ปลดล็อกโหมด Admin / Editor</h3>
+    <p class="muted" style="margin:0 0 10px">กรอก Secret Token เพื่อเปิดสิทธิ์เพิ่ม/แก้ไข/ลบ ดูเบอร์โทรเต็ม และ Push ข้อมูลกลับขึ้น Google Sheets (เก็บไว้ในเครื่องนี้เท่านั้น)</p>
+    <div class="grid">
+      <label class="full">Web App URL<input type="url" name="url" value="${esc(activeUrl())}" placeholder="https://script.google.com/macros/s/.../exec" required></label>
+      <label class="full">Secret Token<input type="password" name="token" value="${esc(syncCfg.token)}" placeholder="กรอก Secret Token" required></label>
+    </div>
+    <div class="bar"><button class="on">ตรวจสอบและปลดล็อก</button>${btn('cancel','ยกเลิก')}</div>
+  </form>`;
+  d.querySelector('#unlock-form').onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const url = String(fd.get('url') || '').trim();
+    const token = String(fd.get('token') || '').trim();
+    const res = await testConnection(url, token);
+    if (res && res.tokenValid) {
+      syncCfg.url = url;
+      syncCfg.token = token;
+      syncCfg.unlocked = true;
+      syncCfg.maskView = false;
+      saveSync();
+      d.close();
+      toast('ปลดล็อกโหมด Admin แล้ว!');
+      await pullFromSheet(true);
+    } else if (res) {
+      toast('Secret Token ไม่ถูกต้อง');
+    }
+  };
+  d.showModal();
+}
+
+function openSettingsDialog() {
+  const d = $('#dlg');
+  const shareUrl = buildShareUrl();
+  d.innerHTML = `<form id="sync-form">
+    <h3>ตั้งค่าการซิงก์ Google Sheets</h3>
+    <div class="note">ข้อมูล Web App URL และ Secret Token จะถูกเก็บแยกไว้ในเครื่องนี้เท่านั้น (ไม่ฝังลงโค้ด) และยังคงบันทึกสำรองใน localStorage / iCloud Drive (rental_ledger_v1.json) เป็น fallback เสมอ</div>
+    <div class="grid">
+      <label class="full">Google Apps Script Web App URL
+        <input type="url" name="url" id="sync-url" value="${esc(syncCfg.url || DEFAULT_WEBAPP_URL)}" placeholder="https://script.google.com/macros/s/.../exec">
+      </label>
+      <label class="full">Secret Token (สำหรับ Admin / Editor: ครีม, ฝ้าย, นินจา, มิ้ง)
+        <input type="password" name="token" id="sync-token" value="${esc(syncCfg.token)}" placeholder="เว้นว่างได้หากต้องการใช้งานแบบ Viewer เท่านั้น">
+      </label>
+      <label class="chk full"><input type="checkbox" name="maskPush" id="sync-maskPush"${syncCfg.maskPush?' checked':''}> ซ่อน/Mask เบอร์โทรลูกค้าตอน Push ขึ้น Google Sheets (เช่น 081-xxx-x286)</label>
+      <label class="chk full"><input type="checkbox" name="maskView" id="sync-maskView"${syncCfg.maskView?' checked':''}> ซ่อน/Mask เบอร์โทรลูกค้าบนหน้าจอนี้</label>
+      <label class="chk full"><input type="checkbox" name="summaryOnly" id="sync-summaryOnly"${syncCfg.summaryOnly?' checked':''}> ซิงก์เฉพาะข้อมูลสรุป/ส่วนแบ่ง (ไม่ส่งรายชื่อลูกค้าขึ้นชีต)</label>
+    </div>
+    <div class="note">สถานะล่าสุด: <b>${esc(syncCfg.lastStatus || 'ยังไม่เคยซิงก์')}</b> · ${esc(fmtTime(syncCfg.lastSync))}${shareUrl ? `<br>ลิงก์แชร์ Viewer: <span style="word-break:break-all">${esc(shareUrl)}</span>` : ''}</div>
+    <div class="bar">
+      <button type="submit" class="on">บันทึกการตั้งค่า</button>
+      ${btn('testConn','Test Connection')}
+      ${btn('pull','Pull')}
+      ${btn('push','Push')}
+      ${btn('copyShare','คัดลอกลิงก์แชร์')}
+      ${btn('clearSync','ล้างการเชื่อมต่อ','','red')}
+      ${btn('cancel','ปิด')}
+    </div>
+  </form>`;
+
+  const readFormToCfg = () => {
+    syncCfg.url = ($('#sync-url').value || '').trim();
+    syncCfg.token = ($('#sync-token').value || '').trim();
+    syncCfg.maskPush = $('#sync-maskPush').checked;
+    syncCfg.maskView = $('#sync-maskView').checked;
+    syncCfg.summaryOnly = $('#sync-summaryOnly').checked;
+  };
+
+  d.querySelector('#sync-form').onsubmit = async e => {
+    e.preventDefault();
+    readFormToCfg();
+    if (!syncCfg.token) syncCfg.unlocked = false;
+    saveSync();
+    d.close();
+    render();
+    toast('บันทึกการตั้งค่าซิงก์แล้ว');
+  };
+  d.showModal();
+}
+
+function guardAdmin() {
+  if (isViewer()) {
+    toast('โหมดดูอย่างเดียว กรุณาปลดล็อก Admin ก่อนแก้ไข');
+    return false;
+  }
+  return true;
+}
+
+function editBooking(id, preset) {
+  if (!guardAdmin()) return;
+  const old = db.bookings.find(b => b.id===id && !b.deleted);
+  openForm(old?'แก้ไขคิว':'เพิ่มคิว', [['channel','ช่องทางลูกค้า','select',[['','เลือกช่องทาง'],'X','LINE']],['name','ชื่อลูกค้า'],['phone','เบอร์โทร','tel'],['place','สถานที่นัดรับ'],['pickup','เวลานัดรับ'],['price','ราคาเช่า (บาท)','number'],['dev','เครื่อง','select',DEV.map(d=>[d.id,d.n])],['type','ประเภทกิจกรรม','select',TYPES],['start','เวลาเริ่มต้น','date'],['end','เวลาสิ้นสุด','date'],['job','งาน'],['pay','ประเภทจ่ายเงิน','select',PAY],['gear','อุปกรณ์ที่เช่า','multi',GEAR]],
+    old || {dev:ui.dev, start:today, end:today, gear:['โทรศัพท์'], ...preset}, async v => {
+      if (v.end < v.start) { toast('วันสิ้นสุดต้องไม่ก่อนวันเริ่ม'); return false; }
+      const clash = activeBookings().some(b => b.id!==id && b.dev===v.dev && b.start<=v.end && b.end>=v.start);
+      if (clash && !await ask('ช่วงนี้มีคิวอื่นอยู่แล้ว บันทึกต่อไหม')) return false;
+      const ts = nowIso();
+      old ? Object.assign(old, v, {updatedAt: ts}) : db.bookings.push({id:uid(), done:false, deleted:false, updatedAt: ts, ...v});
+    });
+}
+
+function editTx(id) {
+  if (!guardAdmin()) return;
+  const old = db.tx.find(x => x.id===id && !x.deleted);
+  openForm(old?'แก้ไขรายการ':'เพิ่มรายการ', [['item','รายการ'],['inc','รายรับ','number'],['exp','รายจ่าย','number'],['div','จ่ายปันผล','number'],['who','ผู้รับ/จ่าย','select',PEOPLE],['date','วันที่','date']],
+    old || {date:today}, v => {
+      const ts = nowIso();
+      old ? Object.assign(old, v, {updatedAt: ts}) : db.tx.push({id:uid(), deleted:false, updatedAt: ts, ...v});
+    });
+}
+
+const addTx = (item, inc, exp, who, date, ref) => db.tx.push({id:uid(), item, inc:r2(inc), exp:r2(exp), div:0, who, date, ref, deleted:false, updatedAt: nowIso()});
+
+const remove = async (list, id) => {
+  if (!guardAdmin()) return;
+  if (!await ask('ลบรายการนี้ไหม')) return;
+  const item = db[list].find(x => x.id===id);
+  if (item) {
+    if (activeUrl()) {
+      item.deleted = true;
+      item.updatedAt = nowIso();
+    } else {
+      db[list] = db[list].filter(x => x.id!==id);
+    }
+  }
+  save();
+};
+
+const ACT = {
+  page: id => { ui.page = id; render(); },
+  dev: id => { ui.dev = id; render(); },
+  day: k => {
+    if (!guardAdmin()) return;
+    const [dv,date] = k.split('|'), first = onDay(dv,date)[0];
+    editBooking(first?.id, {dev:dv, start:date, end:date});
+  },
+  none: async k => {
+    if (!guardAdmin()) return;
+    const list = onDay(...k.split('|'));
+    if (!list.length || !await ask(`ลบ ${list.length} คิวของวันนี้ไหม คิวหลายวันจะถูกลบทุกวัน ส่วนรายการที่ลงบัญชีแล้วยังอยู่`)) return;
+    const ts = nowIso();
+    if (activeUrl()) {
+      list.forEach(b => { b.deleted = true; b.updatedAt = ts; });
+    } else {
+      db.bookings = db.bookings.filter(b => !list.includes(b));
+    }
+    save();
+  },
+  addB: () => editBooking(), editB: editBooking, delB: id => remove('bookings',id),
+  addT: () => editTx(), editT: editTx, delS: id => remove('shares',id),
+  delT: async id => {
+    if (!guardAdmin()) return;
+    const ref = db.tx.find(x => x.id===id)?.ref;
+    await remove('tx',id);
+    if (ref && !activeTx().some(x => x.ref===ref)) {
+      const ts = nowIso();
+      [...db.bookings,...db.shares].forEach(x => { if (x.id===ref) { x.posted = false; x.updatedAt = ts; } });
+      save();
+    }
+  },
+  cancel: () => $('#dlg').close(),
+  postB: id => {
+    if (!guardAdmin()) return;
+    const b = db.bookings.find(b => b.id===id && !b.deleted);
+    if (!b || b.posted) return;
+    openForm('ลงบัญชีรายรับ', [['who','ผู้รับเงิน','select',PEOPLE],['inc','ยอดที่รับ','number'],['date','วันที่รับ','date']], {inc:b.price, date:today}, v => {
+      addTx(`${b.job} (${dev(b.dev).n})`, v.inc, 0, v.who, v.date, b.id);
+      b.posted = true;
+      b.updatedAt = nowIso();
+    });
+  },
+  postS: id => {
+    if (!guardAdmin()) return;
+    const s = db.shares.find(s => s.id===id && !s.deleted);
+    if (!s || s.posted) return;
+    const b = db.bookings.find(x => x.id===s.bid), c = calc(s.total,s.travel,s.pct);
+    if (!b?.posted) addTx(`ค่าเช่า ${s.job}`, s.total, 0, s.sender, s.date, s.id);
+    if (s.travel) addTx(`ค่าเดินทาง ${s.job}`, 0, s.travel, s.sender, s.date, s.id);
+    addTx(`ส่วนแบ่ง ${s.pct}% ${s.job}`, 0, c.share, s.sender, s.date, s.id);
+    const ts = nowIso();
+    s.posted = true; s.updatedAt = ts;
+    if (b) { b.posted = true; b.updatedAt = ts; }
+    save();
+  },
+  export: () => {
+    if (native) return bridge('export');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(db,null,2)], {type:'application/json'}));
+    a.download = `rental-backup-${today}.json`; a.click();
+  },
+  import: () => {
+    if (!guardAdmin()) return;
+    $('#dlg').innerHTML = `<h3>Import JSON</h3><p>เลือกไฟล์ หรือวางข้อความ JSON</p><input type="file" id="file" accept=".json,application/json"><textarea id="paste" rows="6"></textarea><div class="bar">${btn('paste','นำเข้าข้อความ','','on')}${btn('cancel','ยกเลิก')}</div>`;
+    $('#dlg').showModal();
+  },
+  paste: () => importText($('#paste').value),
+  settings: openSettingsDialog,
+  unlock: openUnlockDialog,
+  lock: () => {
+    syncCfg.unlocked = false;
+    syncCfg.maskView = true;
+    saveSync();
+    render();
+    toast('ล็อกกลับเป็นโหมด Viewer แล้ว');
+  },
+  testConn: async () => {
+    const u = $('#sync-url')?.value;
+    const t = $('#sync-token')?.value;
+    await testConnection(u, t);
+  },
+  pull: async () => {
+    if ($('#sync-url')) {
+      syncCfg.url = ($('#sync-url').value || '').trim();
+      syncCfg.token = ($('#sync-token').value || '').trim();
+      syncCfg.maskPush = $('#sync-maskPush').checked;
+      syncCfg.maskView = $('#sync-maskView').checked;
+      syncCfg.summaryOnly = $('#sync-summaryOnly').checked;
+      saveSync();
+    }
+    await pullFromSheet(false);
+  },
+  push: async () => {
+    if ($('#sync-url')) {
+      syncCfg.url = ($('#sync-url').value || '').trim();
+      syncCfg.token = ($('#sync-token').value || '').trim();
+      syncCfg.maskPush = $('#sync-maskPush').checked;
+      syncCfg.maskView = $('#sync-maskView').checked;
+      syncCfg.summaryOnly = $('#sync-summaryOnly').checked;
+      saveSync();
+    }
+    await pushToSheet();
+  },
+  copyShare: async () => {
+    const url = ($('#sync-url')?.value || activeUrl() || '').trim();
+    if (!url) return toast('กรุณากรอก Web App URL ก่อน');
+    syncCfg.url = url;
+    saveSync();
+    if (native) return bridge('copyshare');
+    const shareUrl = buildShareUrl();
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      toast('คัดลอกลิงก์แชร์ Viewer แล้ว');
+    } catch (e) {
+      toast('คัดลอกอัตโนมัติไม่ได้ กรุณาคัดลอกลิงก์จากกล่องข้อความ');
+    }
+  },
+  clearSync: async () => {
+    if (!await ask('ล้างการเชื่อมต่อ Google Sheets ในเครื่องนี้ไหม ข้อมูลในเครื่องยังอยู่ครบ')) return;
+    syncCfg = freshSync();
+    saveSync();
+    $('#dlg').close();
+    render();
+    toast('ล้างการตั้งค่าซิงก์แล้ว');
+  }
+};
+
+async function importText(text) {
+  let d;
+  try { d = JSON.parse(text); } catch (e) {}
+  if (!valid(d)) return toast('ไฟล์หรือข้อความไม่ถูกต้อง');
+  if (!await ask('ข้อมูลปัจจุบันจะถูกแทนที่ ดำเนินการต่อไหม')) return;
+  db = merge(d); canSave = true; $('#dlg').close(); save(); toast('นำเข้าแล้ว');
+}
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-a]');
+  if (el) ACT[el.dataset.a](el.dataset.id);
+});
+document.addEventListener('input', e => {
+  const k = e.target.dataset.f;
+  if (k==='q') { ui.q = e.target.value; $('#list').innerHTML = bookingRows(); }
+  if (e.target.closest('#share')) preview();
+});
+document.addEventListener('change', async e => {
+  const t = e.target, {f, done, split} = t.dataset;
+  if (f && f!=='q' && t.value !== undefined) { if (f==='month' && !t.value) return; ui[f] = t.value; render(); }
+  if (done) {
+    if (!guardAdmin()) { t.checked = !t.checked; return; }
+    const b = db.bookings.find(x => x.id===done);
+    if (b) { b.done = t.checked; b.updatedAt = nowIso(); save(); }
+  }
+  if (split) {
+    if (!guardAdmin()) return render();
+    db.split[split] = r2(t.value);
+    save();
+  }
+  if (t.name==='bid' && t.value) {
+    const b = db.bookings.find(x => x.id===t.value), fm = t.form;
+    if (b) { fm.dev.value = b.dev; fm.date.value = b.start; fm.job.value = b.job; fm.total.value = b.price; preview(); }
+  }
+  if (t.id==='file' && t.files[0]) importText(await t.files[0].text());
+});
+document.addEventListener('submit', e => {
+  if (e.target.id !== 'share') return;
+  e.preventDefault();
+  if (!guardAdmin()) return;
+  const v = Object.fromEntries(new FormData(e.target));
+  if (r2(v.travel) > r2(v.total)) return toast('ค่าเดินทางมากกว่าค่าเช่า');
+  db.shares.push({...v, id:uid(), total:r2(v.total), travel:r2(v.travel), pct:Number(v.pct), deleted:false, updatedAt: nowIso()});
+  save();
+});
+
+render();
+if (!native && activeUrl()) autoPullOnOpen();
+})();
+</script>
+</body>
+</html>
